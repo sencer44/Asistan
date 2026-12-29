@@ -197,8 +197,8 @@
   let recognition = null;
   let wakeLock = null;
   let cachedVoices = [];
-  let keepAliveTimer = null;
   let speechTimeout = null;
+  let restartTimer = null;
 
   function loadVoices() {
     if ('speechSynthesis' in window) {
@@ -254,11 +254,13 @@
 
   function unlockIOSAudio() {
     if (!('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const silentUtter = new SpeechSynthesisUtterance(' ');
-    silentUtter.volume = 0.01;
-    silentUtter.lang = 'ro-RO';
-    window.speechSynthesis.speak(silentUtter);
+    try {
+      window.speechSynthesis.cancel();
+      const silentUtter = new SpeechSynthesisUtterance(' ');
+      silentUtter.volume = 0.01;
+      silentUtter.lang = 'ro-RO';
+      window.speechSynthesis.speak(silentUtter);
+    } catch (e) {}
   }
 
   function testAudio() {
@@ -286,20 +288,38 @@
     if (wakeLock) { wakeLock.release(); wakeLock = null; }
   }
 
-  // Her seferinde temiz bir SpeechRecognition nesnesi oluşturur
+  function cleanupRecognition() {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    if (recognition) {
+      recognition.onstart = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try { recognition.abort(); } catch (e) {}
+      recognition = null;
+    }
+  }
+
+  function scheduleRestart(delayMs) {
+    if (restartTimer) clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => {
+      if (isListening && !isSpeaking && !isProcessing && !isPaused) {
+        createAndStartRecognition();
+      }
+    }, delayMs);
+  }
+
+  // Her turda sıfırdan temiz bir SpeechRecognition nesnesi oluşturur
   function createAndStartRecognition() {
-    if (!isListening || isSpeaking || isPaused) return;
+    if (!isListening || isSpeaking || isProcessing || isPaused) return;
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) return;
 
-    if (recognition) {
-      recognition.onend = null;
-      recognition.onerror = null;
-      recognition.onresult = null;
-      try { recognition.abort(); } catch (e) {}
-      recognition = null;
-    }
+    cleanupRecognition();
 
     recognition = new SpeechRecognition();
     recognition.lang = 'ro-RO';
@@ -318,9 +338,8 @@
       if (isPaused || isSpeaking || isProcessing) return;
 
       const last = event.results[event.results.length - 1];
-      const transcript = last[0].transcript.trim();
+      const transcript = (last && last[0] && last[0].transcript) ? last[0].transcript.trim() : '';
 
-      // Esnetilmiş filtre: 3 harften kısa boş sesleri yoksay
       if (!transcript || transcript.length < 3) {
         return;
       }
@@ -340,29 +359,23 @@
 
     recognition.onend = () => {
       if (isListening && !isSpeaking && !isProcessing && !isPaused) {
-        setTimeout(() => {
-          createAndStartRecognition();
-        }, 350);
+        scheduleRestart(400);
       }
     };
 
     try {
       recognition.start();
     } catch (e) {
-      setTimeout(() => {
-        if (isListening && !isSpeaking && !isProcessing && !isPaused) {
-          createAndStartRecognition();
-        }
-      }, 600);
+      scheduleRestart(700);
     }
   }
 
-  // iOS Safari Takılma Önleyici ve Yavaşlatılmış (0.72) Konuşma Motoru
+  // iOS Safari için pause/resume döngüsü OLMAYAN temiz konuşma motoru
   function speakText(text, langCode, isTest = false) {
     if (!('speechSynthesis' in window) || !text) {
       isProcessing = false;
       isSpeaking = false;
-      if (isListening && !isPaused) createAndStartRecognition();
+      if (isListening && !isPaused) scheduleRestart(500);
       return;
     }
 
@@ -372,22 +385,14 @@
       updateStatus('🔊 Cevap veriliyor...', text);
     }
 
-    if (recognition) {
-      recognition.onend = null;
-      recognition.onresult = null;
-      try { recognition.abort(); } catch (e) {}
-      recognition = null;
+    // 1. Mikrofonu tamamen kapat
+    cleanupRecognition();
+    if (speechTimeout) {
+      clearTimeout(speechTimeout);
+      speechTimeout = null;
     }
 
-    try { window.speechSynthesis.cancel(); } catch (e) {}
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-    if (speechTimeout) clearTimeout(speechTimeout);
-
-    const resumeMic = () => {
-      if (keepAliveTimer) {
-        clearInterval(keepAliveTimer);
-        keepAliveTimer = null;
-      }
+    const finishSpeaking = () => {
       if (speechTimeout) {
         clearTimeout(speechTimeout);
         speechTimeout = null;
@@ -399,13 +404,15 @@
       if (isListening && !isPaused) {
         document.getElementById('statusDot').className = 'dot active';
         updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
-        setTimeout(() => {
-          createAndStartRecognition();
-        }, 700);
+        scheduleRestart(700);
       }
     };
 
+    // 2. Önceki ses kuyruğunu temizle ve iOS ses kanalının hoparlöre geçmesini bekle
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+
     setTimeout(() => {
+      if (!isSpeaking) return;
       if (!cachedVoices.length) loadVoices();
 
       const utter = new SpeechSynthesisUtterance(text);
@@ -417,23 +424,19 @@
       const selectedVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith(shortLang));
       if (selectedVoice) utter.voice = selectedVoice;
 
-      utter.onend = resumeMic;
-      utter.onerror = resumeMic;
+      utter.onend = finishSpeaking;
+      utter.onerror = finishSpeaking;
 
-      keepAliveTimer = setInterval(() => {
-        if (window.speechSynthesis.speaking) {
-          window.speechSynthesis.pause();
-          window.speechSynthesis.resume();
-        }
-      }, 2500);
+      // Güvenlik zaman aşımı (iOS onend tetiklemezse kilitli kalmasın)
+      const maxWait = Math.max(5500, text.length * 220);
+      speechTimeout = setTimeout(finishSpeaking, maxWait);
 
-      const maxWait = Math.max(6000, text.length * 220);
-      speechTimeout = setTimeout(() => {
-        if (isSpeaking) resumeMic();
-      }, maxWait);
-
-      window.speechSynthesis.speak(utter);
-    }, 600);
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch (e) {
+        finishSpeaking();
+      }
+    }, 500);
   }
 
   function calibrateVoice() {
@@ -483,22 +486,13 @@
     isListening = false;
     isSpeaking = false;
     isProcessing = false;
-    if (keepAliveTimer) {
-      clearInterval(keepAliveTimer);
-      keepAliveTimer = null;
-    }
     if (speechTimeout) {
       clearTimeout(speechTimeout);
       speechTimeout = null;
     }
     disableKeepAlive();
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-    if (recognition) {
-      recognition.onend = null;
-      recognition.onresult = null;
-      try { recognition.abort(); } catch (e) {}
-      recognition = null;
-    }
+    try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) {}
+    cleanupRecognition();
     document.getElementById('toggleBtn').textContent = '🎙️ Dinlemeyi Başlat';
     document.getElementById('toggleBtn').classList.remove('stop');
     document.getElementById('statusDot').className = 'dot';
@@ -517,7 +511,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
 {"tr":"Türkçe çeviri","reply_ro":"","reply_pron":""}`;
 
     try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`, {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -535,7 +529,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         updateStatus('API Hatası', 'Detay Türkçe Anlamı kutusunda.');
         addHistory(romanianText, errMsg, '');
         isProcessing = false;
-        if (isListening && !isPaused) createAndStartRecognition();
+        if (isListening && !isPaused) scheduleRestart(600);
         return;
       }
 
@@ -547,7 +541,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         updateStatus('Yanıt Alınamadı', emptyMsg);
         addHistory(romanianText, emptyMsg, '');
         isProcessing = false;
-        if (isListening && !isPaused) createAndStartRecognition();
+        if (isListening && !isPaused) scheduleRestart(600);
         return;
       }
 
@@ -568,7 +562,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
           speakText(parsed.tr, 'tr-TR');
         } else {
           isProcessing = false;
-          if (isListening && !isPaused) createAndStartRecognition();
+          if (isListening && !isPaused) scheduleRestart(600);
         }
       }
     } catch (err) {
@@ -578,7 +572,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
       updateStatus('API Hatası', 'Anahtarınızı veya internet bağlantınızı kontrol edin.');
       addHistory(romanianText, catchMsg, '');
       isProcessing = false;
-      if (isListening && !isPaused) createAndStartRecognition();
+      if (isListening && !isPaused) scheduleRestart(600);
     }
   }
 
