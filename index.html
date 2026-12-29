@@ -197,6 +197,7 @@
   let recognition = null;
   let wakeLock = null;
   let cachedVoices = [];
+  let keepAliveTimer = null;
 
   function loadVoices() {
     if ('speechSynthesis' in window) {
@@ -284,7 +285,7 @@
     if (wakeLock) { wakeLock.release(); wakeLock = null; }
   }
 
-  // Konuşurken mikrofonu susturur, bitince otomatik tekrar başlatır
+  // iOS Safari Takılma Önleyici Konuşma Motoru
   function speakText(text, langCode, isTest = false) {
     if (!('speechSynthesis' in window) || !text) {
       isProcessing = false;
@@ -297,49 +298,66 @@
       updateStatus('🔊 Cevap veriliyor...', text);
     }
 
-    // Mikrofonu geçici olarak durdur (kendi sesini duyup kesmesin)
+    // 1. Önce mikrofonu durdur
     if (recognition && isListening) {
-      try { recognition.stop(); } catch (e) {}
+      try { recognition.abort(); } catch (e) {}
     }
 
-    window.speechSynthesis.cancel();
-    if (!cachedVoices.length) loadVoices();
-
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = langCode;
-    utter.rate = langCode === 'ro-RO' ? 0.96 : 1.02;
-    utter.volume = 1.0;
-
-    const shortLang = langCode.split('-')[0].toLowerCase();
-    const selectedVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith(shortLang));
-    if (selectedVoice) utter.voice = selectedVoice;
+    // 2. Eski konuşmaları temizle
+    try { window.speechSynthesis.cancel(); } catch (e) {}
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
 
     const resumeMic = () => {
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
       isSpeaking = false;
       isProcessing = false;
       if (isListening && !isPaused) {
         document.getElementById('statusDot').className = 'dot active';
         updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
+        // Mikrofonu açmadan önce iOS ses kanalının boşalmasını bekle
         setTimeout(() => {
           if (isListening && !isSpeaking && !isPaused) {
             try { recognition.start(); } catch (e) {}
           }
-        }, 450);
+        }, 700);
       }
     };
 
-    utter.onend = resumeMic;
-    utter.onerror = resumeMic;
-
-    // iOS için güvenli zaman aşımı: onend tetiklenmezse bile mikrofonu geri aç
-    const maxWait = Math.max(4000, text.length * 140);
+    // 3. iOS'un kayıt modundan hoparlör moduna geçmesi için 600ms bekle
     setTimeout(() => {
-      if (isSpeaking) resumeMic();
-    }, maxWait);
+      if (!cachedVoices.length) loadVoices();
 
-    setTimeout(() => {
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = langCode;
+      utter.rate = langCode === 'ro-RO' ? 0.92 : 1.0;
+      utter.volume = 1.0;
+
+      const shortLang = langCode.split('-')[0].toLowerCase();
+      const selectedVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith(shortLang));
+      if (selectedVoice) utter.voice = selectedVoice;
+
+      utter.onend = resumeMic;
+      utter.onerror = resumeMic;
+
+      // iOS Safari uzun cümlelerde sesi dondurmasın diye 2.5 sn'de bir uyandır
+      keepAliveTimer = setInterval(() => {
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.pause();
+          window.speechSynthesis.resume();
+        }
+      }, 2500);
+
+      // Güvenlik zaman aşımı (onend hiç gelmezse kilitli kalmasın)
+      const maxWait = Math.max(5000, text.length * 160);
+      setTimeout(() => {
+        if (isSpeaking) resumeMic();
+      }, maxWait);
+
       window.speechSynthesis.speak(utter);
-    }, 150);
+    }, 600);
   }
 
   function calibrateVoice() {
@@ -429,11 +447,15 @@
     isListening = false;
     isSpeaking = false;
     isProcessing = false;
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
     disableKeepAlive();
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     if (recognition) {
       recognition.onend = null;
-      try { recognition.stop(); } catch (e) {}
+      try { recognition.abort(); } catch (e) {}
     }
     document.getElementById('toggleBtn').textContent = '🎙️ Dinlemeyi Başlat';
     document.getElementById('toggleBtn').classList.remove('stop');
