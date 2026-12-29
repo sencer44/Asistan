@@ -103,7 +103,11 @@
       color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: 0.9rem;
     }
     .field textarea { min-height: 140px; resize: vertical; line-height: 1.4; }
-    .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+    .modal-actions { display: flex; gap: 10px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+    .test-btn {
+      background: var(--green); border: none; color: #000; font-weight: 700;
+      padding: 8px 14px; border-radius: 10px; font-size: 0.9rem; cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -167,8 +171,11 @@
       <textarea id="profileInput"></textarea>
     </div>
     <div class="modal-actions">
-      <button class="icon-btn" onclick="closeSettings()">İptal</button>
-      <button class="icon-btn" style="background:var(--accent); border-color:var(--accent);" onclick="saveSettings()">Kaydet</button>
+      <button class="test-btn" onclick="testAudio()">🔊 Sesi Test Et</button>
+      <div style="display:flex; gap:8px;">
+        <button class="icon-btn" onclick="closeSettings()">İptal</button>
+        <button class="icon-btn" style="background:var(--accent); border-color:var(--accent);" onclick="saveSettings()">Kaydet</button>
+      </div>
     </div>
   </div>
 </div>
@@ -186,7 +193,17 @@
   let mode = 'coach';
   let recognition = null;
   let wakeLock = null;
-  let voiceBaseline = null;
+  let cachedVoices = [];
+
+  function loadVoices() {
+    if ('speechSynthesis' in window) {
+      cachedVoices = window.speechSynthesis.getVoices();
+    }
+  }
+  if ('speechSynthesis' in window) {
+    loadVoices();
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+  }
 
   window.addEventListener('load', () => {
     document.getElementById('apiKeyInput').value = localStorage.getItem('rotr_api_key') || '';
@@ -230,6 +247,21 @@
     document.getElementById('statusSub').textContent = sub;
   }
 
+  // iOS Safari Ses Kilidini Açma
+  function unlockIOSAudio() {
+    if (!('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const silentUtter = new SpeechSynthesisUtterance(' ');
+    silentUtter.volume = 0.01;
+    silentUtter.lang = 'tr-TR';
+    window.speechSynthesis.speak(silentUtter);
+  }
+
+  function testAudio() {
+    unlockIOSAudio();
+    speakTurkish('Ses sistemi çalışıyor. Hazırım.');
+  }
+
   async function enableKeepAlive() {
     const audio = document.getElementById('silentAudio');
     try { await audio.play(); } catch (e) {}
@@ -251,18 +283,26 @@
   }
 
   function speakTurkish(text) {
-    if (!('speechSynthesis' in window)) return;
+    if (!('speechSynthesis' in window) || !text) return;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     utter.lang = 'tr-TR';
-    utter.rate = 1.05;
-    window.speechSynthesis.speak(utter);
+    utter.rate = 1.02;
+    utter.volume = 1.0;
+
+    if (!cachedVoices.length) loadVoices();
+    const trVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith('tr'));
+    if (trVoice) utter.voice = trVoice;
+
+    setTimeout(() => {
+      window.speechSynthesis.speak(utter);
+    }, 60);
   }
 
   function calibrateVoice() {
+    unlockIOSAudio();
     updateStatus('Ses profili alınıyor...', 'Şimdi 4 saniye normal sesinizle konuşun.');
     setTimeout(() => {
-      voiceBaseline = true;
       updateStatus('Ses profili kaydedildi', 'Görüşme sırasında kendi sesinizi yoksaymaya hazır.');
       speakTurkish('Sesiniz kaydedildi.');
     }, 4000);
@@ -270,6 +310,7 @@
 
   function toggleListening() {
     if (!isListening) {
+      unlockIOSAudio();
       startListening();
     } else {
       stopListening();
