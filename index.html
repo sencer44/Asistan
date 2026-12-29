@@ -198,6 +198,7 @@
   let wakeLock = null;
   let cachedVoices = [];
   let keepAliveTimer = null;
+  let speechTimeout = null;
 
   function loadVoices() {
     if ('speechSynthesis' in window) {
@@ -285,10 +286,79 @@
     if (wakeLock) { wakeLock.release(); wakeLock = null; }
   }
 
+  // Her seferinde temiz bir SpeechRecognition nesnesi oluşturur (iOS kilitlenmesini önler)
+  function createAndStartRecognition() {
+    if (!isListening || isSpeaking || isPaused) return;
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return;
+
+    if (recognition) {
+      recognition.onend = null;
+      recognition.onerror = null;
+      recognition.onresult = null;
+      try { recognition.abort(); } catch (e) {}
+      recognition = null;
+    }
+
+    recognition = new SpeechRecognition();
+    recognition.lang = 'ro-RO';
+    recognition.continuous = false; // iOS Safari'de her cümleden sonra temiz sıfırlama için false daha kararlıdır
+    recognition.interimResults = false;
+
+    recognition.onstart = () => {
+      if (!isSpeaking && !isPaused) {
+        document.getElementById('statusDot').className = 'dot active';
+        updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın Romence cümlesi bekleniyor...');
+      }
+    };
+
+    recognition.onresult = async (event) => {
+      if (isPaused || isSpeaking || isProcessing) return;
+
+      const last = event.results[event.results.length - 1];
+      const transcript = last[0].transcript.trim();
+      if (!transcript || transcript.length < 3) return;
+
+      isProcessing = true;
+      document.getElementById('roOut').textContent = transcript;
+      updateStatus('Romence cevap hazırlanıyor...', transcript);
+      await askGemini(transcript);
+    };
+
+    recognition.onerror = (e) => {
+      if (e.error === 'not-allowed') {
+        alert('Mikrofon izni reddedildi. Safari ayarlarından mikrofona izin verin.');
+        stopListening();
+      }
+    };
+
+    recognition.onend = () => {
+      // Eğer konuşma veya API işlemi yoksa, bir sonraki soruyu dinlemek için tekrar başlat
+      if (isListening && !isSpeaking && !isProcessing && !isPaused) {
+        setTimeout(() => {
+          createAndStartRecognition();
+        }, 350);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch (e) {
+      setTimeout(() => {
+        if (isListening && !isSpeaking && !isProcessing && !isPaused) {
+          createAndStartRecognition();
+        }
+      }, 600);
+    }
+  }
+
   // iOS Safari Takılma Önleyici Konuşma Motoru
   function speakText(text, langCode, isTest = false) {
     if (!('speechSynthesis' in window) || !text) {
       isProcessing = false;
+      isSpeaking = false;
+      if (isListening && !isPaused) createAndStartRecognition();
       return;
     }
 
@@ -298,30 +368,38 @@
       updateStatus('🔊 Cevap veriliyor...', text);
     }
 
-    // 1. Önce mikrofonu durdur
-    if (recognition && isListening) {
+    // 1. Eski mikrofonu tamamen kapat ve sıfırla
+    if (recognition) {
+      recognition.onend = null;
+      recognition.onresult = null;
       try { recognition.abort(); } catch (e) {}
+      recognition = null;
     }
 
     // 2. Eski konuşmaları temizle
     try { window.speechSynthesis.cancel(); } catch (e) {}
     if (keepAliveTimer) clearInterval(keepAliveTimer);
+    if (speechTimeout) clearTimeout(speechTimeout);
 
     const resumeMic = () => {
       if (keepAliveTimer) {
         clearInterval(keepAliveTimer);
         keepAliveTimer = null;
       }
+      if (speechTimeout) {
+        clearTimeout(speechTimeout);
+        speechTimeout = null;
+      }
+      if (!isSpeaking) return; // Zaten sıfırlandıysa tekrar çalıştırma
       isSpeaking = false;
       isProcessing = false;
+
       if (isListening && !isPaused) {
         document.getElementById('statusDot').className = 'dot active';
         updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
-        // Mikrofonu açmadan önce iOS ses kanalının boşalmasını bekle
+        // Mikrofonu yeni nesne ile açmadan önce iOS ses kanalının boşalmasını bekle
         setTimeout(() => {
-          if (isListening && !isSpeaking && !isPaused) {
-            try { recognition.start(); } catch (e) {}
-          }
+          createAndStartRecognition();
         }, 700);
       }
     };
@@ -342,7 +420,6 @@
       utter.onend = resumeMic;
       utter.onerror = resumeMic;
 
-      // iOS Safari uzun cümlelerde sesi dondurmasın diye 2.5 sn'de bir uyandır
       keepAliveTimer = setInterval(() => {
         if (window.speechSynthesis.speaking) {
           window.speechSynthesis.pause();
@@ -350,9 +427,8 @@
         }
       }, 2500);
 
-      // Güvenlik zaman aşımı (onend hiç gelmezse kilitli kalmasın)
       const maxWait = Math.max(5000, text.length * 160);
-      setTimeout(() => {
+      speechTimeout = setTimeout(() => {
         if (isSpeaking) resumeMic();
       }, maxWait);
 
@@ -394,53 +470,13 @@
 
     await enableKeepAlive();
 
-    recognition = new SpeechRecognition();
-    recognition.lang = 'ro-RO';
-    recognition.continuous = true;
-    recognition.interimResults = false;
+    isListening = true;
+    isSpeaking = false;
+    isProcessing = false;
+    document.getElementById('toggleBtn').textContent = '⏹️ Dinlemeyi Durdur';
+    document.getElementById('toggleBtn').classList.add('stop');
 
-    recognition.onstart = () => {
-      isListening = true;
-      document.getElementById('toggleBtn').textContent = '⏹️ Dinlemeyi Durdur';
-      document.getElementById('toggleBtn').classList.add('stop');
-      if (!isSpeaking) {
-        document.getElementById('statusDot').className = 'dot active';
-        updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın Romence cümlesi bekleniyor...');
-      }
-    };
-
-    recognition.onresult = async (event) => {
-      // Kendi sesini okurken veya cevap beklerken yeni ses alma
-      if (isPaused || isSpeaking || isProcessing) return;
-
-      const last = event.results[event.results.length - 1];
-      const transcript = last[0].transcript.trim();
-      if (!transcript || transcript.length < 3) return;
-
-      isProcessing = true;
-      document.getElementById('roOut').textContent = transcript;
-      updateStatus('Romence cevap hazırlanıyor...', transcript);
-      await askGemini(transcript);
-    };
-
-    recognition.onerror = (e) => {
-      if (e.error === 'not-allowed') {
-        alert('Mikrofon izni reddedildi. Safari ayarlarından mikrofona izin verin.');
-        stopListening();
-      }
-    };
-
-    recognition.onend = () => {
-      if (isListening && !isSpeaking && !isPaused) {
-        setTimeout(() => {
-          if (isListening && !isSpeaking && !isPaused) {
-            try { recognition.start(); } catch (err) {}
-          }
-        }, 300);
-      }
-    };
-
-    try { recognition.start(); } catch (e) {}
+    createAndStartRecognition();
   }
 
   function stopListening() {
@@ -451,11 +487,17 @@
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
     }
+    if (speechTimeout) {
+      clearTimeout(speechTimeout);
+      speechTimeout = null;
+    }
     disableKeepAlive();
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     if (recognition) {
       recognition.onend = null;
+      recognition.onresult = null;
       try { recognition.abort(); } catch (e) {}
+      recognition = null;
     }
     document.getElementById('toggleBtn').textContent = '🎙️ Dinlemeyi Başlat';
     document.getElementById('toggleBtn').classList.remove('stop');
@@ -493,6 +535,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         updateStatus('API Hatası', 'Detay Türkçe Anlamı kutusunda.');
         addHistory(romanianText, errMsg, '');
         isProcessing = false;
+        if (isListening && !isPaused) createAndStartRecognition();
         return;
       }
 
@@ -504,6 +547,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         updateStatus('Yanıt Alınamadı', emptyMsg);
         addHistory(romanianText, emptyMsg, '');
         isProcessing = false;
+        if (isListening && !isPaused) createAndStartRecognition();
         return;
       }
 
@@ -524,6 +568,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
           speakText(parsed.tr, 'tr-TR');
         } else {
           isProcessing = false;
+          if (isListening && !isPaused) createAndStartRecognition();
         }
       }
     } catch (err) {
@@ -533,6 +578,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
       updateStatus('API Hatası', 'Anahtarınızı veya internet bağlantınızı kontrol edin.');
       addHistory(romanianText, catchMsg, '');
       isProcessing = false;
+      if (isListening && !isPaused) createAndStartRecognition();
     }
   }
 
