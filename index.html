@@ -286,7 +286,7 @@
     if (wakeLock) { wakeLock.release(); wakeLock = null; }
   }
 
-  // Her seferinde temiz bir SpeechRecognition nesnesi oluşturur (iOS kilitlenmesini önler)
+  // Her seferinde temiz bir SpeechRecognition nesnesi oluşturur + gürültü filtresi içerir
   function createAndStartRecognition() {
     if (!isListening || isSpeaking || isPaused) return;
 
@@ -305,6 +305,7 @@
     recognition.lang = 'ro-RO';
     recognition.continuous = false;
     recognition.interimResults = false;
+    recognition.maxAlternatives = 1; // Sadece en net duyulan ana cümleyi al
 
     recognition.onstart = () => {
       if (!isSpeaking && !isPaused) {
@@ -318,7 +319,12 @@
 
       const last = event.results[event.results.length - 1];
       const transcript = last[0].transcript.trim();
-      if (!transcript || transcript.length < 3) return;
+      const wordCount = transcript.split(/\s+/).filter(Boolean).length;
+
+      // Gürültü filtresi: En az 2 kelime veya en az 8 karakter olmayan kısa sesleri yoksay
+      if (!transcript || (wordCount < 2 && transcript.length < 8)) {
+        return;
+      }
 
       isProcessing = true;
       document.getElementById('roOut').textContent = transcript;
