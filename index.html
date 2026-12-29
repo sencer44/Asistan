@@ -303,7 +303,7 @@
 
     recognition = new SpeechRecognition();
     recognition.lang = 'ro-RO';
-    recognition.continuous = false; // iOS Safari'de her cümleden sonra temiz sıfırlama için false daha kararlıdır
+    recognition.continuous = false;
     recognition.interimResults = false;
 
     recognition.onstart = () => {
@@ -334,7 +334,6 @@
     };
 
     recognition.onend = () => {
-      // Eğer konuşma veya API işlemi yoksa, bir sonraki soruyu dinlemek için tekrar başlat
       if (isListening && !isSpeaking && !isProcessing && !isPaused) {
         setTimeout(() => {
           createAndStartRecognition();
@@ -353,7 +352,7 @@
     }
   }
 
-  // iOS Safari Takılma Önleyici Konuşma Motoru
+  // iOS Safari Takılma Önleyici ve Yavaşlatılmış (0.72) Konuşma Motoru
   function speakText(text, langCode, isTest = false) {
     if (!('speechSynthesis' in window) || !text) {
       isProcessing = false;
@@ -368,7 +367,6 @@
       updateStatus('🔊 Cevap veriliyor...', text);
     }
 
-    // 1. Eski mikrofonu tamamen kapat ve sıfırla
     if (recognition) {
       recognition.onend = null;
       recognition.onresult = null;
@@ -376,7 +374,6 @@
       recognition = null;
     }
 
-    // 2. Eski konuşmaları temizle
     try { window.speechSynthesis.cancel(); } catch (e) {}
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     if (speechTimeout) clearTimeout(speechTimeout);
@@ -390,27 +387,25 @@
         clearTimeout(speechTimeout);
         speechTimeout = null;
       }
-      if (!isSpeaking) return; // Zaten sıfırlandıysa tekrar çalıştırma
+      if (!isSpeaking) return;
       isSpeaking = false;
       isProcessing = false;
 
       if (isListening && !isPaused) {
         document.getElementById('statusDot').className = 'dot active';
         updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
-        // Mikrofonu yeni nesne ile açmadan önce iOS ses kanalının boşalmasını bekle
         setTimeout(() => {
           createAndStartRecognition();
         }, 700);
       }
     };
 
-    // 3. iOS'un kayıt modundan hoparlör moduna geçmesi için 600ms bekle
     setTimeout(() => {
       if (!cachedVoices.length) loadVoices();
 
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = langCode;
-      utter.rate = langCode === 'ro-RO' ? 0.92 : 1.0;
+      utter.rate = langCode === 'ro-RO' ? 0.72 : 1.0; // Tekrar edebilmeniz için yavaşlatılmış Romence hız
       utter.volume = 1.0;
 
       const shortLang = langCode.split('-')[0].toLowerCase();
@@ -427,7 +422,7 @@
         }
       }, 2500);
 
-      const maxWait = Math.max(5000, text.length * 160);
+      const maxWait = Math.max(6000, text.length * 220);
       speechTimeout = setTimeout(() => {
         if (isSpeaking) resumeMic();
       }, maxWait);
