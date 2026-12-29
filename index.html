@@ -37,6 +37,7 @@
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); transition: 0.3s; }
     .dot.active { background: var(--green); box-shadow: 0 0 10px var(--green); }
     .dot.paused { background: var(--amber); }
+    .dot.speaking { background: var(--accent); box-shadow: 0 0 10px var(--accent); }
     .icon-btn {
       background: var(--card); border: 1px solid var(--border); color: var(--text);
       padding: 8px 14px; border-radius: 10px; font-size: 0.9rem; cursor: pointer;
@@ -190,6 +191,8 @@
 
   let isListening = false;
   let isPaused = false;
+  let isSpeaking = false;
+  let isProcessing = false;
   let mode = 'coach';
   let recognition = null;
   let wakeLock = null;
@@ -235,7 +238,7 @@
       updateStatus('Duraklatıldı (Siz konuşuyorsunuz)', 'Bıraktığınızda tekrar karşı tarafı dinleyecek.');
     } else {
       btn.classList.remove('holding');
-      if (isListening) {
+      if (isListening && !isSpeaking) {
         dot.className = 'dot active';
         updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın Romence cümlesi bekleniyor...');
       }
@@ -258,7 +261,7 @@
 
   function testAudio() {
     unlockIOSAudio();
-    speakRomanian('Bună ziua, sunt Sencer.');
+    speakText('Bună ziua, sunt Sencer.', 'ro-RO', true);
   }
 
   async function enableKeepAlive() {
@@ -281,36 +284,62 @@
     if (wakeLock) { wakeLock.release(); wakeLock = null; }
   }
 
-  // Sadece Romence (ro-RO) okur
-  function speakRomanian(roText) {
-    if (!('speechSynthesis' in window) || !roText) return;
+  // Konuşurken mikrofonu susturur, bitince otomatik tekrar başlatır
+  function speakText(text, langCode, isTest = false) {
+    if (!('speechSynthesis' in window) || !text) {
+      isProcessing = false;
+      return;
+    }
+
+    isSpeaking = true;
+    document.getElementById('statusDot').className = 'dot speaking';
+    if (!isTest) {
+      updateStatus('🔊 Cevap veriliyor...', text);
+    }
+
+    // Mikrofonu geçici olarak durdur (kendi sesini duyup kesmesin)
+    if (recognition && isListening) {
+      try { recognition.stop(); } catch (e) {}
+    }
+
     window.speechSynthesis.cancel();
     if (!cachedVoices.length) loadVoices();
 
-    const roUtter = new SpeechSynthesisUtterance(roText);
-    roUtter.lang = 'ro-RO';
-    roUtter.rate = 0.96;
-    roUtter.volume = 1.0;
-    const roVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith('ro'));
-    if (roVoice) roUtter.voice = roVoice;
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = langCode;
+    utter.rate = langCode === 'ro-RO' ? 0.96 : 1.02;
+    utter.volume = 1.0;
 
-    setTimeout(() => window.speechSynthesis.speak(roUtter), 60);
-  }
+    const shortLang = langCode.split('-')[0].toLowerCase();
+    const selectedVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith(shortLang));
+    if (selectedVoice) utter.voice = selectedVoice;
 
-  // Sadece "Sadece Çeviri (TR)" modu seçiliyse Türkçe okur
-  function speakTurkish(trText) {
-    if (!('speechSynthesis' in window) || !trText) return;
-    window.speechSynthesis.cancel();
-    if (!cachedVoices.length) loadVoices();
+    const resumeMic = () => {
+      isSpeaking = false;
+      isProcessing = false;
+      if (isListening && !isPaused) {
+        document.getElementById('statusDot').className = 'dot active';
+        updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
+        setTimeout(() => {
+          if (isListening && !isSpeaking && !isPaused) {
+            try { recognition.start(); } catch (e) {}
+          }
+        }, 450);
+      }
+    };
 
-    const trUtter = new SpeechSynthesisUtterance(trText);
-    trUtter.lang = 'tr-TR';
-    trUtter.rate = 1.02;
-    trUtter.volume = 1.0;
-    const trVoice = cachedVoices.find(v => v.lang && v.lang.toLowerCase().startsWith('tr'));
-    if (trVoice) trUtter.voice = trVoice;
+    utter.onend = resumeMic;
+    utter.onerror = resumeMic;
 
-    setTimeout(() => window.speechSynthesis.speak(trUtter), 60);
+    // iOS için güvenli zaman aşımı: onend tetiklenmezse bile mikrofonu geri aç
+    const maxWait = Math.max(4000, text.length * 140);
+    setTimeout(() => {
+      if (isSpeaking) resumeMic();
+    }, maxWait);
+
+    setTimeout(() => {
+      window.speechSynthesis.speak(utter);
+    }, 150);
   }
 
   function calibrateVoice() {
@@ -318,7 +347,7 @@
     updateStatus('Ses profili alınıyor...', 'Şimdi 4 saniye normal sesinizle konuşun.');
     setTimeout(() => {
       updateStatus('Ses profili kaydedildi', 'Görüşme sırasında kendi sesinizi yoksaymaya hazır.');
-      speakTurkish('Sesiniz kaydedildi.');
+      speakText('Sesiniz kaydedildi.', 'tr-TR', true);
     }, 4000);
   }
 
@@ -356,16 +385,21 @@
       isListening = true;
       document.getElementById('toggleBtn').textContent = '⏹️ Dinlemeyi Durdur';
       document.getElementById('toggleBtn').classList.add('stop');
-      document.getElementById('statusDot').className = 'dot active';
-      updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın Romence cümlesi bekleniyor...');
+      if (!isSpeaking) {
+        document.getElementById('statusDot').className = 'dot active';
+        updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın Romence cümlesi bekleniyor...');
+      }
     };
 
     recognition.onresult = async (event) => {
-      if (isPaused) return;
+      // Kendi sesini okurken veya cevap beklerken yeni ses alma
+      if (isPaused || isSpeaking || isProcessing) return;
+
       const last = event.results[event.results.length - 1];
       const transcript = last[0].transcript.trim();
       if (!transcript || transcript.length < 3) return;
 
+      isProcessing = true;
       document.getElementById('roOut').textContent = transcript;
       updateStatus('Romence cevap hazırlanıyor...', transcript);
       await askGemini(transcript);
@@ -379,8 +413,12 @@
     };
 
     recognition.onend = () => {
-      if (isListening) {
-        try { recognition.start(); } catch (err) {}
+      if (isListening && !isSpeaking && !isPaused) {
+        setTimeout(() => {
+          if (isListening && !isSpeaking && !isPaused) {
+            try { recognition.start(); } catch (err) {}
+          }
+        }, 300);
       }
     };
 
@@ -389,10 +427,13 @@
 
   function stopListening() {
     isListening = false;
+    isSpeaking = false;
+    isProcessing = false;
     disableKeepAlive();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
     if (recognition) {
       recognition.onend = null;
-      recognition.stop();
+      try { recognition.stop(); } catch (e) {}
     }
     document.getElementById('toggleBtn').textContent = '🎙️ Dinlemeyi Başlat';
     document.getElementById('toggleBtn').classList.remove('stop');
@@ -429,6 +470,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         document.getElementById('replyWrapper').style.display = 'none';
         updateStatus('API Hatası', 'Detay Türkçe Anlamı kutusunda.');
         addHistory(romanianText, errMsg, '');
+        isProcessing = false;
         return;
       }
 
@@ -439,6 +481,7 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
         document.getElementById('replyWrapper').style.display = 'none';
         updateStatus('Yanıt Alınamadı', emptyMsg);
         addHistory(romanianText, emptyMsg, '');
+        isProcessing = false;
         return;
       }
 
@@ -450,20 +493,24 @@ Sana Romence bir cümle gelecek. Yanıtını SADECE aşağıdaki JSON formatınd
       if (mode === 'coach' && parsed.reply_ro) {
         document.getElementById('replyWrapper').style.display = 'block';
         document.getElementById('replyOut').innerHTML = `<strong>${parsed.reply_ro}</strong><br><span style="color:#d1fae5;font-size:0.85rem;">Okunuşu: ${parsed.reply_pron || ''}</span>`;
-        speakRomanian(parsed.reply_ro);
+        addHistory(romanianText, parsed.tr || '—', parsed.reply_ro);
+        speakText(parsed.reply_ro, 'ro-RO');
       } else {
         document.getElementById('replyWrapper').style.display = 'none';
-        if (parsed.tr) speakTurkish(parsed.tr);
+        addHistory(romanianText, parsed.tr || '—', '');
+        if (parsed.tr) {
+          speakText(parsed.tr, 'tr-TR');
+        } else {
+          isProcessing = false;
+        }
       }
-
-      addHistory(romanianText, parsed.tr || '—', parsed.reply_ro || '');
-      updateStatus('Dinleniyor (RO → Direkt RO Cevap)', 'Karşı tarafın bir sonraki cümlesi bekleniyor...');
     } catch (err) {
       const catchMsg = 'BAĞLANTI/KOD HATASI: ' + (err.message || err);
       document.getElementById('trOut').textContent = catchMsg;
       document.getElementById('replyWrapper').style.display = 'none';
       updateStatus('API Hatası', 'Anahtarınızı veya internet bağlantınızı kontrol edin.');
       addHistory(romanianText, catchMsg, '');
+      isProcessing = false;
     }
   }
 
